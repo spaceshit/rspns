@@ -8,6 +8,7 @@ from tree_sitter import Language, Parser
 import tree_sitter_javascript
 
 from .models import Document, Node, ParseError
+from .processing import matches
 
 
 CATEGORIES = {
@@ -33,6 +34,60 @@ PAINT_PROPERTIES = {
     "margin", "marginTop", "marginBottom", "marginLeft", "marginRight",
     "padding", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight",
 }
+
+# Multiple syntax identifiers, not substrings in comments or arbitrary strings.
+# These are heuristics for analysis, never a proof that a module is unmodified.
+LIBRARY_SIGNATURES = {
+    "Vue": {"__v_isRef", "__v_isReactive", "createElementVNode", "defineComponent", "onMounted"},
+    "jQuery": {"jquery", "ajaxSettings", "Deferred", "Callbacks", "pushStack"},
+    "Swiper": {"swiper", "slidesPerView", "slideTo", "loopCreate", "slidesGrid"},
+    "MobileDetect": {"mobileDetectRules", "prepareDetectionCache", "mobileGrade", "getVersionStr"},
+    "flatpickr locales": {"flatpickr", "l10ns", "weekdays", "months", "rangeSeparator", "firstDayOfWeek"},
+}
+
+
+def bundled_libraries(root, data):
+    """Locate likely vendor factory bodies in numeric-keyed module tables.
+
+    Unknown modules and unbundled code are deliberately left alone. Network
+    clients are not classified: their endpoints are useful to response analysis.
+    """
+    bodies = {}
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if node.type == "object":
+            entries = [c for c in node.named_children if c.type != "comment"]
+            factories = []
+            for entry in entries:
+                key = entry.child_by_field_name("key")
+                value = entry.child_by_field_name("value")
+                if (entry.type != "pair" or key is None or key.type != "number"
+                        or value is None or value.type not in {"function_expression", "arrow_function"}):
+                    break
+                params = value.child_by_field_name("parameters")
+                body = value.child_by_field_name("body")
+                if (params is None or len(params.named_children) > 3
+                        or any(c.type != "identifier" for c in params.named_children)
+                        or body is None or body.type != "statement_block"):
+                    break
+                factories.append((key, body))
+            else:
+                if len(factories) >= 2:
+                    for key, body in factories:
+                        identifiers = {
+                            data[c.start_byte:c.end_byte].decode("utf-8")
+                            for c in walk_ast(body)
+                            if c.type in {"identifier", "property_identifier"}
+                        }
+                        for library, signature in LIBRARY_SIGNATURES.items():
+                            if signature <= identifiers:
+                                bodies[body.start_byte] = (library, data[key.start_byte:key.end_byte].decode("utf-8"))
+                                break
+                    # Do not mistake nested application objects for module tables.
+                    continue
+        pending.extend(reversed(node.named_children))
+    return bodies
 
 
 def parse(text):
@@ -61,6 +116,7 @@ def presentation_detector(root, data):
         return data[n.start_byte:n.end_byte].decode("utf-8") if n else ""
 
     declarations = Counter()
+    reassigned_names = set()
     animation_dependencies = False
     paint_reads = set()
     for node in walk_ast(root):
@@ -104,8 +160,12 @@ def presentation_detector(root, data):
                     if ident.type in {"identifier", "shorthand_property_identifier_pattern"}:
                         declarations[text(ident)] += 1
         elif node.type in {"assignment_expression", "augmented_assignment_expression"}:
-            if text(node.child_by_field_name("left")) in {"document", "document.getElementById", "document.querySelector", "document.createElement"}:
+            target = text(node.child_by_field_name("left"))
+            reassigned_names.add(target)
+            if target in {"document", "document.getElementById", "document.querySelector", "document.createElement"}:
                 declarations["document"] += 1
+        elif node.type == "update_expression":
+            reassigned_names.add(text(node.child_by_field_name("argument")))
         elif node.type == "import_clause":
             for ident in walk_ast(node):
                 if ident.type == "identifier":
@@ -132,9 +192,7 @@ def presentation_detector(root, data):
             name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
             if name and declarations[text(name)] == 1 and is_dom(value):
                 # Reassigned aliases can refer to arbitrary application objects.
-                reassigned = any(n.type in {"assignment_expression", "augmented_assignment_expression"}
-                                 and text(n.child_by_field_name("left")) == text(name) for n in walk_ast(root))
-                if not reassigned:
+                if text(name) not in reassigned_names:
                     dom_names.add(text(name))
 
     def presentation(statement):
@@ -175,6 +233,8 @@ class JavaScriptStrategy:
         if tree.root_node.has_error:
             raise ParseError("Invalid JavaScript syntax; original source retained")
         presentation = presentation_detector(tree.root_node, data)
+        libraries = (bundled_libraries(tree.root_node, data)
+                     if context.config.reduction.javascript_mode == "analysis" else {})
 
         def text(n):
             return data[n.start_byte:n.end_byte].decode("utf-8")
@@ -195,11 +255,15 @@ class JavaScriptStrategy:
                         children=[convert(child, (*path, i)) for i, child in enumerate(children)],
                         category=CATEGORIES.get(n.type, "syntax"), ref=ref,
                         syntax={"gaps": gaps, "presentation": presentation(n),
+                                "library": libraries.get(n.start_byte) if n.type == "statement_block" else None,
                                 "statement_list": n.parent is not None and n.parent.type in {"program", "statement_block"}})
 
         return Document("javascript", [convert(tree.root_node)], source=input.body)
 
     def render(self, document, context):
+        filters = context.config.filters.get("javascript")
+        includes = filters and (filters.include_symbols or filters.include_categories or filters.include_paths)
+
         def omitted(node):
             kind = node.syntax.get("original_kind", node.kind)
             if kind in {"program", "method_definition", "comment"}:
@@ -217,6 +281,19 @@ class JavaScriptStrategy:
         def render(node):
             if node.kind == "omitted":
                 return omitted(node)
+            library = node.syntax.get("library")
+            # Explicit selection and protection take precedence over heuristics.
+            if (library and not includes and not node.protected
+                    and not any(matches(p[:len(node.path)], node.path)
+                                for p in context.config.reduction.protected_paths)):
+                label, module = library
+                context.reductions.append({"operation": "omit_library", "library": label,
+                                           "module": module, "ref": node.ref,
+                                           "original_bytes": node.ref["end_byte"] - node.ref["start_byte"],
+                                           "recognition": "heuristic"})
+                context.warnings.append("JavaScript analysis mode omits likely library implementations using heuristics; output is for analysis, not execution. Modified vendor code may be omitted too.")
+                # A string statement survives whitespace/comment compaction.
+                return '{"rspns: omitted ' + label + ' module ' + module + ' (analysis only)";}'
             if context.config.reduction.remove_presentation and node.syntax.get("presentation"):
                 context.reductions.append({"operation": "remove_presentation", "ref": node.ref})
                 return "" if node.syntax.get("statement_list") else ";"

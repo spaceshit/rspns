@@ -39,8 +39,11 @@ class ReductionConfig:
     protected_paths: list[Path] = field(default_factory=list)
     sample_paths: dict[Path, int] = field(default_factory=dict)
     remove_presentation: bool = True
+    javascript_mode: str = "conservative"
 
     def __post_init__(self) -> None:
+        if self.javascript_mode not in {"conservative", "analysis"}:
+            raise ValueError("javascript_mode must be 'conservative' or 'analysis'")
         if self.string_threshold is not None and self.string_threshold < 1:
             raise ValueError("string_threshold must be positive or None")
         if self.string_prefix < 0 or self.string_suffix < 0:

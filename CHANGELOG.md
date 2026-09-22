@@ -7,8 +7,22 @@ and the project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-09-22
+
+### Added
+
+- `python -m rspns FILE` prints only the summarized body to stdout. File extensions
+  select HTML, JavaScript, JSON or XML; other extensions use content detection.
+  Warnings/errors go to stderr. `--js-mode analysis` enables lossy bundle reduction.
+
 ### Changed
 
+- Added opt-in JavaScript `analysis` mode for heuristic omission of recognized
+  library factories in numeric module tables, with explicit placeholders and byte
+  references. Default JavaScript preservation is unchanged. Added a local-file
+  measurement example and tested on a minified bundle (36.15% byte reduction).
+- JavaScript DOM alias checks collect reassignments in one pass and also account
+  for increment/decrement updates.
 - HTML detection inspects the actual root and doctype rather than namespaces in
   embedded CSS/SVG; misleading namespaces no longer cause an unchanged XML fallback.
 - HTML removes class-only layout and empty containers even on scripted pages,

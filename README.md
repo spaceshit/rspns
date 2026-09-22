@@ -15,6 +15,28 @@ uv run pytest -q
 
 Python 3.11+; synchronous, local processing. No LLM, browser or HTTP client required.
 
+## Command line
+
+```sh
+pip install rspns
+python -m rspns page.html
+python -m rspns script.js
+python -m rspns page.html > page.summarized.html
+```
+
+The command prints only the summarized body to stdout, without a report or extra
+newline. Warnings and errors go to stderr; input errors return a nonzero exit code.
+The input file is read without being modified. Use a different filename when
+redirecting output. HTML, JS (`.js`, `.mjs`, `.cjs`), JSON and XML extensions select
+the format; other extensions use automatic content detection.
+
+JavaScript defaults to conservative reduction. To enable the lossy library
+omission described below, including for scripts embedded in HTML:
+
+```sh
+python -m rspns script.js --js-mode analysis > script.summarized.js
+```
+
 ## Quick start
 
 ```python
@@ -63,6 +85,39 @@ control state are retained. Long JS literals are kept intact because they may be
 validation values, endpoints or other functional data. Third-party animation libraries
 are not guessed to be harmless. Scripts remain `<script>` elements containing code;
 they are never executed by the library, nor replaced with inert template elements.
+
+### JavaScript bundles for LLM analysis
+
+Already minified bundles have almost no whitespace to remove. Beautifying first
+does not help the syntax-based reducer identify more removable code. For an
+explicitly lossy summary, enable `ReductionConfig(javascript_mode="analysis")`:
+
+```python
+from rspns import ReductionConfig, SummaryConfig, Summarizer
+
+config = SummaryConfig(reduction=ReductionConfig(javascript_mode="analysis"))
+output = Summarizer(config).summarize(body, content_type="javascript")
+```
+
+This mode recognizes likely Vue, jQuery, Swiper, MobileDetect and flatpickr locale
+implementations inside numeric-keyed module tables using multiple syntax identifiers.
+It replaces each recognized factory body with a string statement identifying the
+omitted library and module. Module IDs, factory parameters, unknown modules and code
+outside the recognized factories remain. Network client libraries are not classified.
+Recognition is heuristic: customized library code can also be omitted. **The output
+is for LLM analysis, not execution or a complete security review of dependencies.**
+Unsupported bundle layouts and standalone libraries remain conservative; there is
+no guaranteed reduction ratio. Explicit JavaScript inclusions disable library
+omission, and `protected_paths` can protect individual factory bodies/subtrees.
+Diagnostics record original UTF-8 byte ranges and library names for every omission.
+The default `javascript_mode="conservative"` retains functional library code.
+
+To measure a local bundle and save its reduced output and diagnostic report:
+
+```sh
+uv run python examples/reduce_javascript.py tests/testJS.js tests/testJS.summarized.js \
+  --mode analysis --report /tmp/testJS.report.json
+```
 
 Keep the original response if you need to inspect discarded content later. A summary
 does not guarantee retention of every possible security clue. No content is fetched

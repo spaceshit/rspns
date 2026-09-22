@@ -128,3 +128,84 @@ def test_embedded_js_filters_and_presentation():
     assert output.startswith('<script>') and output.endswith('</script>')
     assert 'style.color' not in output and '/debug' not in output
     assert 'function keep(){return validate();}' in output
+
+
+def analysis_config(**kwargs):
+    return SummaryConfig(reduction=ReductionConfig(javascript_mode="analysis", **kwargs))
+
+
+def library_bundle(markers=None):
+    markers = markers or 'lib.jquery;lib.ajaxSettings;lib.Deferred;lib.Callbacks;lib.pushStack;'
+    return ('const modules={17:function(module,exports){' + markers
+            + 'vendorImplementation();},23:function(module,exports){'
+            + 'if(!token)throw new Error("missing token");fetch("/api/save",{method:"POST",body:token});}};'
+            + 'modules[23](module,exports);')
+
+
+def test_analysis_omits_recognized_factory_and_preserves_application():
+    source = library_bundle()
+    conservative = summarize(source)
+    result = Summarizer(analysis_config()).summarize_result(source, content_type="js")
+    assert not parse(result.content).root_node.has_error
+    assert 'vendorImplementation()' in conservative
+    assert 'vendorImplementation()' not in result.content
+    assert 'rspns: omitted jQuery module 17 (analysis only)' in result.content
+    assert source[source.index('23:function'):] in result.content
+    omission, = [r for r in result.reductions if r['operation'] == 'omit_library']
+    assert omission['library'] == 'jQuery' and omission['module'] == '17'
+    ref = omission['ref']
+    original = source.encode()[ref['start_byte']:ref['end_byte']]
+    assert b'vendorImplementation' in original
+    assert omission['original_bytes'] == len(original)
+    assert 'not execution' in ' '.join(result.warnings)
+
+
+@pytest.mark.parametrize('markers', [
+    'lib.jquery;lib.ajaxSettings;',
+    'const text="jquery ajaxSettings Deferred Callbacks pushStack";',
+    '/* jquery ajaxSettings Deferred Callbacks pushStack */',
+])
+def test_analysis_does_not_match_partial_signatures_or_text(markers):
+    assert 'vendorImplementation()' in summarize(library_bundle(markers), analysis_config())
+
+
+def test_analysis_leaves_unbundled_and_unknown_code_intact():
+    source = 'function app(){lib.jquery;lib.ajaxSettings;lib.Deferred;lib.Callbacks;lib.pushStack;fetch("/api");}'
+    assert summarize(source, analysis_config()) == source
+    # Named application methods are not numeric module factories.
+    assert 'vendorImplementation' in summarize(library_bundle().replace('17:', 'app:'), analysis_config())
+
+
+def test_analysis_explicit_inclusions_and_protection_keep_implementation():
+    config = analysis_config()
+    config.filters['javascript'] = FilterConfig(include_symbols={'modules'})
+    assert 'vendorImplementation()' in summarize(library_bundle(), config)
+    assert 'vendorImplementation()' in summarize(library_bundle(), analysis_config(protected_paths=[()]))
+
+
+def test_analysis_applies_to_embedded_scripts():
+    output = Summarizer(analysis_config()).summarize('<script>' + library_bundle() + '</script>')
+    assert output.startswith('<script>') and output.endswith('</script>')
+    assert 'rspns: omitted jQuery' in output and '/api/save' in output
+
+
+def test_invalid_javascript_mode():
+    with pytest.raises(ValueError, match='javascript_mode'):
+        ReductionConfig(javascript_mode='unknown')
+
+
+def test_updated_dom_alias_is_not_treated_as_dom_element():
+    source = 'let el=document.querySelector("#x");el++;el.style.color="red";'
+    assert 'style.color' in summarize(source)
+
+
+def test_zero_argument_factory_does_not_prevent_bundle_recognition():
+    source = library_bundle().replace('23:function(module,exports)', '23:function()')
+    assert 'rspns: omitted jQuery' in summarize(source, analysis_config())
+
+
+def test_analysis_recognition_is_independent_of_formatting():
+    source = library_bundle().replace(';', ';\n    ').replace('{', '{\n    ')
+    output = summarize(source, analysis_config())
+    assert 'rspns: omitted jQuery' in output
+    assert 'vendorImplementation' not in output and '/api/save' in output
